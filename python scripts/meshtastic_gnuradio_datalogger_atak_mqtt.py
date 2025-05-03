@@ -67,8 +67,6 @@ DEFAULT_POSITION_STALE = None
 DEFAULT_WAYPOINT_STALE = None
 CLEANUP_INTERVAL = None
 
-NODE_DB_PATH = None
-NODE_DB = {}
 LOG_JSONL = None
 LOG_CSV = None
 
@@ -100,7 +98,7 @@ CHANNEL_NAMES = {
 CHANNEL_DB = {}
 CHANNEL_DB_PATH = None
 
-# --- Configuration ---
+# Global Configuration
 CONFIG = {
     "channels": []
 }
@@ -120,6 +118,11 @@ DEFAULT_CONFIG = {
             "key": "2PG7OiApB1nwvP+rz05pAQ=="
         }
     ],
+    "nodes": {
+        # Node ID to name mappings
+        # "deadbeef": "Node 1",
+        # "12345678": "Node 2"
+    },
     "tak": {
         "enabled": False,
         "url": "",
@@ -150,10 +153,6 @@ DEFAULT_CONFIG = {
         "csv": {
             "enabled": False,
             "file": "packets.csv"
-        },
-        "node_mapping": {
-            "enabled": True,
-            "file": "nodes.json"
         }
     },
     "network": {
@@ -234,7 +233,7 @@ class MeshtasticTAKClient:
         self.messages_failed = 0
     
     async def start(self):
-        global STATUS
+        global STATUS, TAK_QUEUE
         self.running = True
         STATUS["tak_connected"] = False
         print("🟡 Connecting to TAK server...")
@@ -369,7 +368,7 @@ def create_position_cot(lat: float, lon: float, alt: float, sender_id: str, send
         # Create CoT event
         event = ET.Element("event")
         event.set("version", "2.0")
-        event.set("type", "a-f-G-U-C")  # Friendly Ground Unit (Generic)
+        event.set("type", "b-m-p-s-p-i")  # Blue sphere/orb icon
         event.set("uid", f"MESH-{sender_id}")
         event.set("how", "m-g")  # GPS
         
@@ -419,13 +418,13 @@ def create_position_cot(lat: float, lon: float, alt: float, sender_id: str, send
         # Convert to string with proper XML declaration
         xml_str = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(event, encoding='unicode')
         
-        if ARGS.tak_url:  # Only show TAK-related messages if TAK is enabled
+        if CONFIG['tak']['enabled']:  # Only show TAK-related messages if TAK is enabled
             print(f"📍 Created position CoT for {sender_name} at {lat}, {lon}")
             print(f"   CoT Data: {xml_str[:200]}...")  # Show first 200 chars of CoT
             
         return xml_str.encode('utf-8')
     except Exception as e:
-        if ARGS.tak_url:  # Only show TAK-related errors if TAK is enabled
+        if CONFIG['tak']['enabled']:  # Only show TAK-related errors if TAK is enabled
             print(f"❌ Error creating position CoT: {e}")
         return None
 
@@ -681,30 +680,29 @@ def create_position_update_cot(sender_id: str, sender_name: str) -> Optional[byt
         return None
 
 # --- Node Mapping ---
-def load_node_db(path):
-    global NODE_DB
-    try:
-        if Path(path).exists():
-            with open(path, 'r') as f:
-                NODE_DB = json.load(f)
-        else:
-            NODE_DB = {}
-    except Exception as e:
-        print(f"❌ Failed to load node DB: {e}")
-        NODE_DB = {}
+def get_node_name(node_id: str) -> str:
+    """Get node name from ID, with broadcast handling"""
+    if node_id == "ffffffff":
+        return "BROADCAST"
+    return CONFIG.get('nodes', {}).get(node_id, f"unknown-{node_id}")
 
-def save_node_db(path):
-    try:
-        with open(path, 'w') as f:
-            json.dump(NODE_DB, f, indent=2)
-    except Exception as e:
-        print(f"❌ Failed to save node DB: {e}")
+def update_node_name(node_id: str, long_name: str) -> None:
+    """Update node name in config"""
+    if node_id and long_name:
+        if 'nodes' not in CONFIG:
+            CONFIG['nodes'] = {}
+        if CONFIG['nodes'].get(node_id) != long_name:
+            CONFIG['nodes'][node_id] = long_name
+            save_config()
 
-def update_node_db(node_id, long_name):
-    if node_id and long_name and NODE_DB.get(node_id) != long_name:
-        NODE_DB[node_id] = long_name
-        if NODE_DB_PATH:
-            save_node_db(NODE_DB_PATH)
+def save_config():
+    """Save current configuration to file"""
+    config_path = os.path.join(os.path.dirname(__file__), 'config.json')
+    try:
+        with open(config_path, 'w') as f:
+            json.dump(CONFIG, f, indent=4)
+    except Exception as e:
+        print(f"❌ Error saving config: {e}")
 
 # --- Channel Mapping ---
 def load_channel_db(path):
@@ -904,12 +902,6 @@ def dataDecryptor(meshPacket, aesKey):
     return decryptor.update(meshPacket['data']) + decryptor.finalize()
 
 # --- Protobuf Decoder ---
-def get_node_name(node_id: str) -> str:
-    """Get node name from ID, with broadcast handling"""
-    if node_id == "ffffffff":
-        return "BROADCAST"
-    return NODE_DB.get(node_id, f"unknown-{node_id}")
-
 def decodeProtobuf(packetData, sender_id, raw_packet):
     """Decode protobuf data from packet"""
     data = mesh_pb2.Data()
@@ -973,7 +965,7 @@ def decodeProtobuf(packetData, sender_id, raw_packet):
                     if "text" in parsed:
                         decoded["text"] = parsed["text"]
                     if data.portnum in [4, 5] and "longName" in parsed:
-                        update_node_db(sender_id, parsed["longName"])
+                        update_node_name(sender_id, parsed["longName"])
                         decoded["sender_name"] = parsed["longName"]
                     # Handle channel settings packets
                     if data.portnum == 4:  # Admin packet
@@ -1165,10 +1157,8 @@ def print_config_summary():
     if logging.get('enabled', True):
         json_cfg = logging.get('json', {})
         csv_cfg = logging.get('csv', {})
-        node_cfg = logging.get('node_mapping', {})
         print(f"   JSON logging: {json_cfg.get('enabled', False)} -> {json_cfg.get('file', '')}")
         print(f"   CSV logging: {csv_cfg.get('enabled', False)} -> {csv_cfg.get('file', '')}")
-        print(f"   Node mapping: {node_cfg.get('enabled', True)} -> {node_cfg.get('file', '')}")
     
     # Network Configuration
     network = CONFIG.get('network', {})
@@ -1200,9 +1190,6 @@ def update_args_from_config():
     
     if ARGS.output_csv is None and CONFIG['logging']['csv']['enabled']:
         ARGS.output_csv = CONFIG['logging']['csv']['file']
-    
-    if ARGS.node_db is None and CONFIG['logging']['node_mapping']['enabled']:
-        ARGS.node_db = CONFIG['logging']['node_mapping']['file']
     
     if ARGS.net is None and CONFIG['network']['zmq']['enabled']:
         ARGS.net = CONFIG['network']['zmq']['host']
@@ -1256,45 +1243,22 @@ def cleanup_positions() -> None:
     except Exception as e:
         print(f"❌ Error in position cleanup: {e}")
 
+# --- Logging Setup ---
+def setup_logging():
+    """Setup logging based on configuration"""
+    global LOG_JSONL, LOG_CSV
+    
+    if CONFIG['logging']['json']['enabled']:
+        LOG_JSONL = CONFIG['logging']['json']['file']
+    
+    if CONFIG['logging']['csv']['enabled']:
+        LOG_CSV = CONFIG['logging']['csv']['file']
+        init_csv()
+
 # --- Main Execution ---
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description='Meshtastic Packet Decoder with ATAK and MQTT Support')
-    parser.add_argument('-i', '--input', dest='input', help='Hex SDR capture of a Meshtastic LoRa packet')
-    parser.add_argument('-n', '--net', dest='net', help='Network ZeroMQ server IP or hostname')
-    parser.add_argument('-p', '--port', dest='port', help='Network port for ZeroMQ')
-    parser.add_argument('--node-db', dest='node_db', help='Path to JSON file storing node ID -> name mappings')
-    parser.add_argument('--output-json', dest='output_json', help='Path to write decoded packets as JSON lines')
-    parser.add_argument('--output-csv', dest='output_csv', help='Path to write decoded packets as CSV')
-    
-    # MQTT arguments
-    parser.add_argument('--mqtt-url', dest='mqtt_url', help='MQTT broker URL')
-    parser.add_argument('--mqtt-user', dest='mqtt_user', help='MQTT username')
-    parser.add_argument('--mqtt-pass', dest='mqtt_pass', help='MQTT password')
-    
-    # ATAK arguments
-    parser.add_argument('--tak-url', dest='tak_url', help='ATAK server URL (e.g., tcp://tak.example.com:8087)')
-    parser.add_argument('--tak-user', dest='tak_user', help='ATAK username')
-    parser.add_argument('--tak-pass', dest='tak_pass', help='ATAK password')
-    
-    # Feature flags
-    parser.add_argument('--send-waypoints', dest='send_waypoints', action='store_true',
-                      help='Enable sending waypoints to MQTT/TAK')
-    
-    # Config file
-    parser.add_argument('--config', dest='config_file', help='Path to config file (default: config.json)')
-    
-    ARGS = parser.parse_args()  # Store args globally for access in functions
-
-    # Load configuration first
+    # Load configuration
     load_config()
-    
-    # Update args from config
-    update_args_from_config()
-    
-    # Initialize databases
-    if ARGS.node_db:
-        NODE_DB_PATH = ARGS.node_db
-        load_node_db(NODE_DB_PATH)
     
     # Load config and get keys
     aesKeys = []
@@ -1308,38 +1272,39 @@ if __name__ == "__main__":
         print("⚠️ No valid keys found in config, using default Meshtastic key")
         aesKeys = [base64.b64decode("1PG7OiApB1nwvP+rz05pAQ==")]
 
-    # Setup output files
-    if ARGS.output_json:
-        LOG_JSONL = ARGS.output_json
-    if ARGS.output_csv:
-        LOG_CSV = ARGS.output_csv
-        init_csv()
+    # Setup logging
+    setup_logging()
 
     # Setup MQTT if configured
-    if ARGS.mqtt_url:
-        setup_mqtt(ARGS.mqtt_url, ARGS.mqtt_user, ARGS.mqtt_pass)
+    if CONFIG['mqtt']['enabled']:
+        setup_mqtt(
+            CONFIG['mqtt']['broker_url'],
+            CONFIG['mqtt']['username'],
+            CONFIG['mqtt']['password']
+        )
     
     # Setup ATAK if configured
     tak_client = None
     tak_thread = None
-    if ARGS.tak_url:
-        tak_client = MeshtasticTAKClient(ARGS.tak_url, ARGS.tak_user, ARGS.tak_pass)
+    if CONFIG['tak']['enabled']:
+        tak_client = MeshtasticTAKClient(
+            CONFIG['tak']['url'],
+            CONFIG['tak']['username'],
+            CONFIG['tak']['password']
+        )
         tak_thread = threading.Thread(target=tak_client.run, daemon=True)
         tak_thread.start()
 
     try:
-        # Check if network settings are configured either via command line or config
-        if ARGS.net and ARGS.port:
-            networkParse(ARGS.net, ARGS.port, aesKeys)
-        elif CONFIG['network']['zmq']['enabled']:
-            networkParse(CONFIG['network']['zmq']['host'], 
-                        CONFIG['network']['zmq']['port'], 
-                        aesKeys)
-        elif ARGS.input:
-            packet = dataExtractor(ARGS.input)
-            tryAllKeysAndDecode(packet, aesKeys)
+        # Check if network settings are configured
+        if CONFIG['network']['zmq']['enabled']:
+            networkParse(
+                CONFIG['network']['zmq']['host'],
+                CONFIG['network']['zmq']['port'],
+                aesKeys
+            )
         else:
-            print("❗ Please provide either --input or configure network settings in config.json")
+            print("❗ Please configure network settings in config.json")
             sys.exit(1)
     finally:
         if MQTT_CLIENT:
