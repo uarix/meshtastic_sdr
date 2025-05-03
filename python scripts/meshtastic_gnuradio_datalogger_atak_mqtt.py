@@ -83,6 +83,9 @@ COT_STALE = 600
 # Waypoint tracking
 WAYPOINTS: Dict[int, dict] = {}
 
+# Position tracking
+LAST_POSITIONS: Dict[str, dict] = {}
+
 # Channel name mapping
 CHANNEL_NAMES = {
     0: "Primary",
@@ -568,8 +571,17 @@ def process_packet(packet: dict):
             MQTT_CLIENT.publish(MQTT_TOPIC, json.dumps(packet))
             STATUS["mqtt_messages_sent"] += 1
         
+        # Store position if available
+        if "latitude" in packet and "longitude" in packet:
+            LAST_POSITIONS[packet["sender"]] = {
+                "lat": packet["latitude"],
+                "lon": packet["longitude"],
+                "alt": packet.get("altitude", 0),
+                "time": datetime.now(timezone.utc)
+            }
+        
         # Handle position data
-        if "latitude" in packet and "longitude" in packet and ARGS.tak_url:
+        if "latitude" in packet and "longitude" in packet and CONFIG['tak']['send_positions']:
             print("\n📍 Creating CoT for position data")
             cot = create_position_cot(
                 packet["latitude"], 
@@ -584,34 +596,46 @@ def process_packet(packet: dict):
                 print("✅ Position CoT queued for TAK")
         
         # Handle waypoints if enabled
-        elif "portnum" in packet and packet["portnum"] == 8 and ARGS.send_waypoints and ARGS.tak_url:
+        elif "portnum" in packet and packet["portnum"] == 8 and CONFIG['tak']['send_waypoints']:
             if "payload" in packet and isinstance(packet["payload"], dict):
                 wp = packet["payload"]
                 if "latitudeI" in wp and "longitudeI" in wp:
                     lat = wp["latitudeI"] / 1e7
                     lon = wp["longitudeI"] / 1e7
                     print(f"\n📍 Creating CoT for waypoint: {wp.get('name', 'Unnamed')} at {lat}, {lon}")
-                    cot = create_position_cot(
-                        lat,
-                        lon,
-                        0,  # altitude
-                        f"{packet['sender']}-WP{wp.get('id', '')}",
-                        wp.get('name', 'Waypoint'),
-                        f"Waypoint from {packet.get('sender_name', 'Unknown')}"
-                    )
+                    cot = create_waypoint_cot(wp, packet["sender"], packet.get("sender_name", "Unknown"))
                     if cot:
                         TAK_QUEUE.put(cot)
                         print("✅ Waypoint CoT queued for TAK")
         
         # Handle position sharing text messages
-        elif "text" in packet and "position" in packet["text"].lower() and ARGS.tak_url:
-            print("\n📍 Position sharing message detected, creating CoT")
+        elif "text" in packet and "position" in packet["text"].lower() and CONFIG['tak']['send_text_positions']:
+            print("\n📍 Position sharing message detected")
             sender_id = packet.get("sender", "unknown")
             sender_name = packet.get("sender_name", sender_id)
-            cot = create_position_update_cot(sender_id, sender_name)
-            if cot:
-                TAK_QUEUE.put(cot)
-                print("✅ Position update CoT queued for TAK")
+            
+            # Check if we have a recent position for this sender
+            if sender_id in LAST_POSITIONS:
+                pos = LAST_POSITIONS[sender_id]
+                time_diff = (datetime.now(timezone.utc) - pos["time"]).total_seconds()
+                
+                if time_diff < DEFAULT_POSITION_STALE:
+                    print(f"   Using recent position from {time_diff:.1f} seconds ago")
+                    cot = create_position_cot(
+                        pos["lat"],
+                        pos["lon"],
+                        pos["alt"],
+                        sender_id,
+                        sender_name,
+                        "Position shared via text message"
+                    )
+                    if cot:
+                        TAK_QUEUE.put(cot)
+                        print("✅ Position CoT queued for TAK")
+                else:
+                    print(f"   Last known position too old ({time_diff:.1f} seconds)")
+            else:
+                print("   No recent position data available")
                 
     except Exception as e:
         print(f"❌ Error processing packet: {e}")
@@ -1027,6 +1051,8 @@ def networkParse(ipAddr: str, port: int, aesKeys: list) -> None:
     socket.setsockopt(zmq.SUBSCRIBE, b'')
     print(f"🔗 Connected to {ipAddr}:{port}...\n")
 
+    last_cleanup = time.time()
+
     try:
         while True:
             if socket.poll(10) != 0:
@@ -1038,9 +1064,13 @@ def networkParse(ipAddr: str, port: int, aesKeys: list) -> None:
                     print(f"❌ Error processing message: {e}")
             else:
                 time.sleep(0.1)
-                # Cleanup expired waypoints periodically
-                if random.random() < 0.1:  # ~10% chance per iteration
+                
+                # Periodic cleanup
+                current_time = time.time()
+                if current_time - last_cleanup > CLEANUP_INTERVAL:
                     cleanup_expired_waypoints()
+                    cleanup_positions()
+                    last_cleanup = current_time
     except KeyboardInterrupt:
         print("\n⚡ Interrupted by user")
     except Exception as e:
@@ -1195,6 +1225,36 @@ def get_channel_keys():
         keys.append("1PG7OiApB1nwvP+rz05pAQ==")  # Default Meshtastic key
     
     return keys
+
+def cleanup_positions() -> None:
+    """Remove expired positions and send deletion messages to ATAK"""
+    try:
+        current_time = datetime.now(timezone.utc)
+        expired = []
+        
+        for node_id, pos in LAST_POSITIONS.items():
+            time_diff = (current_time - pos["time"]).total_seconds()
+            if time_diff > DEFAULT_POSITION_STALE:
+                expired.append(node_id)
+                
+                # Create deletion message for TAK
+                event = ET.Element("event")
+                event.set("version", "2.0")
+                event.set("type", "t-x-d-d")  # Deletion message
+                event.set("uid", f"MESH-{node_id}")
+                event.set("time", current_time.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                event.set("how", "h-g-i-g-o")
+                event.set("stale", current_time.strftime("%Y-%m-%dT%H:%M:%SZ"))
+                
+                TAK_QUEUE.put(ET.tostring(event))
+                print(f"🗑️ Deleted expired position for node: {node_id}")
+        
+        # Remove expired positions
+        for node_id in expired:
+            del LAST_POSITIONS[node_id]
+            
+    except Exception as e:
+        print(f"❌ Error in position cleanup: {e}")
 
 # --- Main Execution ---
 if __name__ == "__main__":
