@@ -118,8 +118,10 @@ def dataExtractor(data):
         'data' : hexStringToBinary(data[32:len(data)])
     }
     if debug:
+        dest_int = int(msb2lsb(str(meshPacketHex['dest'].hex())),16)
+        sender_int = int(msb2lsb(str(meshPacketHex['sender'].hex())),16)
         print("##### PACKET DATA START #####")
-        print("dest "   + msb2lsb(str(meshPacketHex['dest'].hex())) + " sender " + msb2lsb(str(meshPacketHex['sender'].hex())) )
+        print("dest "   + msb2lsb(str(meshPacketHex['dest'].hex())) + " (" + str(dest_int) + ")"  + " sender " + msb2lsb(str(meshPacketHex['sender'].hex())) + " (" + str(sender_int) + ")" )
         print("id "     + msb2lsb(str(int(meshPacketHex['packetID'].hex(),16))) )
         print("flags "  + str(meshPacketHex['flags'].hex()))
         print("chanhash "  + str(meshPacketHex['channelHash'].hex()))
@@ -277,7 +279,8 @@ def networkParse(ipAddr, port, aesKey):
             else:
                 timeNow = datetime.now()
                 print("Datetime: " + timeNow.strftime("%Y-%m-%d %H:%M:%S"))
-                extractedData = dataExtractor(msg.hex())
+                raw_data = msg.hex()
+                extractedData = dataExtractor(raw_data[6:])  # Strip the first 3 bytes of header info (Is this PMT header)?
                 PacketID  = extractedData['packetID'].hex()
                 if debug:
                     print("Packet: " + msg.hex())

@@ -11,6 +11,7 @@ import socket
 import zmq
 import pmt
 import random
+import struct
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 from meshtastic import protocols, mesh_pb2, mqtt_pb2, portnums_pb2, BROADCAST_NUM
@@ -24,8 +25,9 @@ global_message_id = random.getrandbits(32)
 
 ##### START PARSE COMMANDLINE INPUT #####
 
-parser = argparse.ArgumentParser(description='Process incoming command parmeters')
-parser.add_argument('-o', '--output', action='store', dest='output', help='SDR transmit of provided hex string. Does no processing of said data.')
+parser = argparse.ArgumentParser(description='Process incoming command parameters')
+parser.add_argument('-m', '--message', action='store', dest='output', help='message to transmit in plain text')
+parser.add_argument('-c', '--channel', action='store', dest='channel', help='Channel name to transmit message to')
 parser.add_argument('-n', '--net', action='store',dest='net', help='Network TCP in ip or DNS. ZeroMQ protocol.')
 parser.add_argument('-p', '--port', action='store',dest='port', help='Network port')
 parser.add_argument('-k', '--key', action='store',dest='key', help='AES key override in Base64')
@@ -80,9 +82,17 @@ def decimal_to_little_endian(decimal_number):
 def generate_mesh_packet(destination_id, sender, encoded_message):
     global global_message_id
 
-    channel="LongFast"
+    if args.channel:
+        channel = args.channel
+    else:
+        channel="LongFast"
+        
     node_name="test"
-    key="1PG7OiApB1nwvP+rz05pAQ=="
+    if args.key:
+        key = args.key
+    else:
+        key="1PG7OiApB1nwvP+rz05pAQ=="
+        
     mesh_packet = mesh_pb2.MeshPacket()
   
     # Use the global message ID and increment it for the next call
@@ -97,8 +107,8 @@ def generate_mesh_packet(destination_id, sender, encoded_message):
     mesh_packet.want_ack = False
     #mesh_packet.want_response = False
     #mesh_packet.channelIndex=0
-    #mesh_packet.channel = generate_hash(channel, key)
-    mesh_packet.channel = 8
+    mesh_packet.channel = generate_hash(channel, key)
+    #mesh_packet.channel = 8
     mesh_packet.hop_limit = 3
 
     print("destination " + str(mesh_packet.to))
@@ -109,8 +119,8 @@ def generate_mesh_packet(destination_id, sender, encoded_message):
     if key == "":
         mesh_packet.decoded.CopyFrom(encoded_message)
     else:
-        #dirty hack to add flags
-        flags=b'\x81\x08\x00\x00'
+	# Add channel hash
+        flags=b'\x81' + struct.pack('>B', mesh_packet.channel) + b'\x00\x00'
         mesh_packet.encrypted = flags + encrypt_message(key, sender, encoded_message)
         print("Encrypted Message. " + mesh_packet.encrypted.hex())
 
@@ -155,8 +165,8 @@ def networkTransmit(ipAddr, port, rawData, destination, sender):
     print("Preparing Message")
     data=publish_message(destination,sender,rawData)
     print("Sending " + data)
-    for _ in range(6):
-        socket.send(pmt.serialize_str(pmt.to_pmt(data)))
+    data_bytes = bytearray.fromhex(data)
+    socket.send(pmt.serialize_str(pmt.intern(data_bytes)))
 
 ##### START OPTIONAL NETWORK PROCESS #####
 
@@ -176,3 +186,4 @@ if __name__ == "__main__":
     except Exception as e:
         # No data, no workie
         print("Transmission halted."+ str(e))
+        raise
