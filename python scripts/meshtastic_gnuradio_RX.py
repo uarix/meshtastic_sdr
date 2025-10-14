@@ -54,40 +54,59 @@ args = parser.parse_args()
 
 ##### END PARSE COMMANDLINE INPUT #####
 
-
-
 ##### START AES KEY ASSIGNMENT BLOCK #####
 
-def parseAESKey(aesKey):
+def parseAESKey(keyFilePath):
 
-    # We look if there's a "NOKEY" declaration, a key provided, or an absence of key. We do the right thing depending on each choice.
-    # The "NOKEY" is basically ham mode. You're forbidden from using encryption.
-    # If you dont provide a key, we use the default one. We try to make it easy on our users!
-    # Note this format is in Base64
+    keylist = {}
+    
+    # default channel key and is replaced if you have another channel hash of 0x08 in your key file
+    keylist["08"] = base64.b64decode(("1PG7OiApB1nwvP+rz05pAQ==").encode('ascii'))
 
-    try:
-        if args.key == "0" or args.key == "NOKEY" or args.key == "nokey" or args.key == "NONE" or args.key == "none" or args.key == "HAM" or args.key == "ham":
-            meshtasticFullKeyBase64 = "AAAAAAAAAAAAAAAAAAAAAA=="
-        elif ( len(args.key) > 0 ):
-            meshtasticFullKeyBase64 = args.key
-    except:
-        meshtasticFullKeyBase64 = "1PG7OiApB1nwvP+rz05pAQ=="
+    # open the file
+    with open(keyFilePath) as keyFile:
+        # read each line
+        for key in keyFile:
+            entry = key.split(", ")
+            entry[1] = entry[1].replace("\n", "")
+            
+
+
+            # We look if there's a "NOKEY" declaration, a key provided, or an absence of key. We do the right thing depending on each choice.
+            # The "NOKEY" is basically ham mode. You're forbidden from using encryption.
+            # If you dont provide a key, we use the default one. We try to make it easy on our users!
+            # Note this format is in Base64
+
+            try:
+                if entry[1] == "0" or entry[1] == "NOKEY" or entry[1] == "nokey" or entry[1] == "NONE" or entry[1] == "none" or entry[1] == "HAM" or entry[1] == "ham":
+                    meshtasticFullKeyBase64 = "AAAAAAAAAAAAAAAAAAAAAA=="
+                elif ( len(entry[1]) > 0 ):
+                    meshtasticFullKeyBase64 = entry[1]
+            except:
+                meshtasticFullKeyBase64 = "1PG7OiApB1nwvP+rz05pAQ=="
 
 
 
-    # Validate the key is 128bit/32byte or 256bit/64byte long. Fail if not.
+            # Validate the key is 128bit/32byte or 256bit/64byte long. Fail if not.
 
-    aesKeyLength = len(base64.b64decode(meshtasticFullKeyBase64).hex())
-    if (aesKeyLength == 32 or aesKeyLength == 64):
-        pass
-    else:
-        if debug:
-            print("The included AES key appears to be invalid. The key length is" , aesKeyLength , "and is not the key length of 128 or 256 bits.")
-        sys.exit()
+            aesKeyLength = len(base64.b64decode(meshtasticFullKeyBase64).hex())
+            if (aesKeyLength == 32 or aesKeyLength == 64):
+                pass
+            else:
+                if debug:
+                    print("The included AES key appears to be invalid. The key length is" , aesKeyLength , "and is not the key length of 128 or 256 bits.")
+                sys.exit()
 
+            keylist[entry[0]] = base64.b64decode(entry[1].encode('ascii'))
+
+    # close the file
+    keyFile.close()
+
+    if debug:
+        print(keylist)
 
     # Convert the key FROM Base64 TO hexadecimal.
-    return base64.b64decode(meshtasticFullKeyBase64.encode('ascii'))
+    return keylist
 
 ##### END AES KEY ASSIGNMENT BLOCK #####
 
@@ -133,7 +152,16 @@ def dataExtractor(data):
 
 ##### START DECRYPTION PROCESS #####
 
-def dataDecryptor(meshPacketHex, aesKey):
+def dataDecryptor(meshPacketHex, keylist):
+
+
+
+    aesKey = keylist.get(str(meshPacketHex['channelHash'].hex()))
+    
+
+    # No key matches the channel hash
+    if (aesKey == None):
+        return meshPacketHex
 
     # Build the nonce. This is (packetID)+(00000000)+(sender)+(00000000) for a total of 128bit
     # Even though sender is a 32 bit number, internally its used as a 64 bit number.
@@ -148,7 +176,7 @@ def dataDecryptor(meshPacketHex, aesKey):
 
 
     # Initialize the cipher
-    cipher = Cipher(algorithms.AES(meshtasticFullKeyHex), modes.CTR(aesNonce), backend=default_backend())
+    cipher = Cipher(algorithms.AES(aesKey), modes.CTR(aesNonce), backend=default_backend())
     decryptor = cipher.decryptor()
 
     # Do the decryption. Note, that this cipher is reversible, so running the cipher on encrypted gives decrypted, and running the cipher on decrypted gives encrypted.
@@ -218,9 +246,10 @@ def decodeProtobuf(packetData, sourceID, destID):
         case 64 : # SERIAL_APP
             print(" ")
         case 65 : # STORE_FORWARD_APP
-            sfwd = mesh_pb2.StoreAndForward()
-            sfwd.ParseFromString(data.payload)
-            data = "STORE_FORWARD_APP " + str(sfwd)
+            #sfwd = mesh_pb2.StoreAndForward()
+            #sfwd.ParseFromString(data.payload)
+            #data = "STORE_FORWARD_APP " + str(sfwd)
+            data = "STORE_FORWARD_APP "
         case 67 : # TELEMETRY_APP
             env = telemetry_pb2.Telemetry()
             env.ParseFromString(data.payload)
@@ -295,12 +324,13 @@ def networkParse(ipAddr, port, aesKey):
 
 
 if __name__ == "__main__":
+    if args.debug:
+        debug=True
+
     meshtasticFullKeyHex = parseAESKey(args.key)
 
     # Network branch. Doesnt exit, so we need IP Port and AES key
     try:
-        if args.debug:
-            debug=True
         if len(args.net) > 0 and len(args.port) > 0:
             if debug:
                 print(args.net, args.port)
